@@ -20,7 +20,7 @@
  * 通道可用性的证据来自它的前身（sentinel/watch 的告警已在生产送达过）；本插件沿用同一实现。
  */
 import { spawn } from 'node:child_process'
-import { readFileSync, existsSync, unlinkSync, appendFileSync, mkdirSync } from 'node:fs'
+import { readFileSync, existsSync, unlinkSync, appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -46,6 +46,8 @@ export interface AlertTransportOptions {
   dryRun?: boolean
   /** 干跑落点（dryRun 为 true 时必填，否则干跑本身也失败——不许静默吞掉） */
   dryRunPath?: string
+  /** 双通道均失败时，完整正文的落盘目录（缺省 `${DSH_HOME}/alert-evidence`） */
+  evidenceDir?: string
 }
 
 /** 子进程内执行的取回脚本：POST JSON，把响应体写入文件。 */
@@ -134,6 +136,60 @@ function sendViaCurl(url: string, body: string, proxy: string, timeoutMs: number
   })
 }
 
+/**
+ * Telegram sendMessage 单条正文上限 4096 字符；留余量（转义与计数差异）。
+ *
+ * **本文件是这份能力的唯一正本**（2026-10-18 重构 P1）。在此之前，同一实现以
+ * `alert-transport.ts` 之名在 `dsh-agent-guardian` / `dsh-agent-sentinel` / `dsh-agent-watch`
+ * 各存一份、独立演化 ⇒ 10-17 只给 guardian 那份加了截断，而真正在发告警的是 sentinel
+ * ⇒ `message is too long` 原样复发 15 次（跨 10-16~10-18）。收成一份后，「改一处不等于
+ * 改全部」这个失效形态在结构上消失——不是靠纪律，是靠只剩一个落点。
+ */
+const TELEGRAM_TEXT_LIMIT = 3500
+
+/**
+ * 把超长告警正文截断到通道上限内。
+ *
+ * 存在理由：通道有硬上限时，**正文必须自带截断**——否则告警越「信息完整」越送不出去。
+ * 本机实测（2026-10-18）：一个「候选集合」字段是**当次全部会话 id**，669 个会话拼接约
+ * 25,985 字符，而 Telegram 上限 4,096 ⇒ 超限 6.3 倍，双通道全被
+ * `Bad Request: message is too long` 拒绝。
+ *
+ * 策略：保留头部（结论在最前），尾部标注原长度。截断只发生在发送层，源头日志不受影响。
+ * @param text - 原始告警正文
+ * @returns 不超过 TELEGRAM_TEXT_LIMIT 的正文（短文本原样返回）
+ */
+export function clampAlertText(text: string): string {
+  if (text.length <= TELEGRAM_TEXT_LIMIT) return text
+  const tail = '…（已截断，原文 ' + String(text.length) + ' 字符）'
+  return text.slice(0, TELEGRAM_TEXT_LIMIT - tail.length) + tail
+}
+
+/**
+ * 把**未截断的完整正文**落盘留证，供发送失败后追溯。
+ *
+ * 存在理由：告警被拒时日志只有一句「message is too long」，
+ * **没有任何地方能回答「被拒的正文多长、长什么样、是哪类告警拼出来的」**。
+ * 截断发生在发送层，故原始正文必须在此**截断之前**落盘。
+ *
+ * 观测绝不反噬主流程（AGENTS.md §5.22 规则 3）：任何异常吞掉并返回 `null`。
+ * @param dir - 证据目录（不存在则尝试创建）
+ * @param text - 原始完整正文（截断前）
+ * @param reason - 结论原因短标签（写入文件名，便于按类归档）
+ * @returns 落盘路径；不可写 ⇒ `null`（不抛错、不影响发送）
+ */
+export function dumpAlertEvidence(dir: string, text: string, reason: string): string | null {
+  try {
+    mkdirSync(dir, { recursive: true })
+    const safe = reason.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 40)
+    const path = join(dir, 'alert-' + String(Date.now()) + '-' + safe + '.txt')
+    writeFileSync(path, text, 'utf8')
+    return path
+  } catch {
+    return null
+  }
+}
+
 /** 干跑落点：把载荷原样追加到文件（验收时用，不占主人带宽）。 */
 function dryRunWrite(path: string, payload: Record<string, unknown>): AlertTransportResult {
   if (!path || path.trim().length === 0) {
@@ -163,7 +219,7 @@ export async function sendTelegramAlert(opts: AlertTransportOptions): Promise<Al
   }
   const timeoutMs = opts.timeoutMs ?? 15000
   const url = 'https://api.telegram.org/bot' + token + '/sendMessage'
-  const body = JSON.stringify({ chat_id: Number(chatId), text, disable_notification: false })
+  const body = JSON.stringify({ chat_id: Number(chatId), text: clampAlertText(text), disable_notification: false })
 
   const primary = await sendViaNodeFetch(url, body, timeoutMs)
   const primaryJudge = judgeTelegramResponse(primary.code, primary.out)
@@ -174,9 +230,17 @@ export async function sendTelegramAlert(opts: AlertTransportOptions): Promise<Al
   const fallbackJudge = judgeTelegramResponse(fallback.code, fallback.out)
   if (fallbackJudge.ok) return { ok: true, channel: 'curl', detail: 'curl 兜底送达（主通道失败：' + primaryJudge.detail + '）' }
 
+  // 双通道都失败：把**截断前的完整正文**落盘（P0 遗留的取证盲区，2026-10-18 补到唯一出口）。
+  // 没有这一步，事后只能看到「message is too long」而无法回答「被拒的正文长什么样」。
+  const evidenceDir = opts.evidenceDir || join(process.env['DSH_HOME'] || process.cwd(), 'alert-evidence')
+  const saved = dumpAlertEvidence(evidenceDir, text, 'dual-channel-fail')
+  const evidenceNote = saved
+    ? '（原文 ' + String(text.length) + ' 字符已落盘：' + saved + '）'
+    : '（原文 ' + String(text.length) + ' 字符落盘失败）'
+
   return {
     ok: false,
     channel: 'curl',
-    detail: '双通道均失败：node-fetch[' + primaryJudge.detail + '] curl[' + fallbackJudge.detail + ']',
+    detail: '双通道均失败：node-fetch[' + primaryJudge.detail + '] curl[' + fallbackJudge.detail + '] ' + evidenceNote,
   }
 }
