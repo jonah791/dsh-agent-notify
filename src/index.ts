@@ -32,10 +32,61 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { composeAlertText, decideSend, normalizeDedupKey, type AlertInput } from './notify.ts'
 import { sendTelegramAlert, type AlertTransportResult } from './transport.ts'
+
+/**
+ * 从留痕重建去重状态（2026-10-18 修复 · 事故 `t-79d7bdec`）。
+ *
+ * **事故**：`lastSent` 是模块级**进程内**变量 ⇒ 每次进程重启归零 ⇒ 同键告警重新判
+ * 「首次告警（无历史发送记录）」⇒ **冷却形同虚设**。而重启恰是故障场景下最常见的事
+ * （崩溃自愈 / 热重载 / 启动器）⇒ **越故障越挡不住重复告警**，与设计意图相反。
+ * 实测：2026-10-18 主人一天收到 **16 条**同一 dedupKey、同一内容（332 字符）的告警，
+ * 每条 reason 都是「首次」；而当天唯一的 `suppressed`（20:39）恰好落在两次重启之间。
+ *
+ * **旧设计为何没兜住**：注释写「重启后从留痕重建由调用方按需自行处理」——但 `alert()`
+ * 的签名只有 `{ title, lines, dedupKey }`，**调用方根本没有入口**。三个调用点全核对过
+ * （manor ×2 · lifecycle `shared.ts` · life-core），都只传三字段。
+ *
+ * **正解**：**notify 自己从留痕重建**——留痕（I4）是既有的单一真源，最后一条
+ * `stage='sent'` 行就是「上次实际发出」的事实。零新文件、零调用方改动、判据单一真源
+ * （§5.22 规则 4）。
+ *
+ * **边界**：只读尾部固定窗口（留痕会长期增长，不能全读）；无 sent 行 / 解析失败 / 文件
+ * 不可读 ⇒ 返回 `null`，调用方据此保持「无历史」（与修复前同行为）并**落一行留痕**——
+ * 不静默、也不假装有历史。
+ *
+ * @param tracePath - 留痕文件路径（调用方已解析好绝对路径）
+ * @returns 最后一条 sent 行的 `{ atMs, dedupKey }`；找不到则 `null`
+ */
+export function rebuildDedupFromTrace(tracePath: string): { atMs: number; dedupKey: string } | null {
+  try {
+    if (!existsSync(tracePath)) return null
+    const size = statSync(tracePath).size
+    const start = Math.max(0, size - 64 * 1024)
+    const fd = openSync(tracePath, 'r')
+    const buf = Buffer.alloc(size - start)
+    try {
+      readSync(fd, buf, 0, buf.length, start)
+    } finally {
+      closeSync(fd)
+    }
+    const lines = buf.toString('utf8').split('\n')
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i]
+      if (line === undefined || !line.includes('"stage":"sent"')) continue
+      try {
+        const row = JSON.parse(line) as { at?: unknown; dedupKey?: unknown }
+        const atMs = typeof row.at === 'string' ? Date.parse(row.at) : NaN
+        if (!Number.isFinite(atMs)) continue
+        return { atMs, dedupKey: normalizeDedupKey(typeof row.dedupKey === 'string' ? row.dedupKey : '') }
+      } catch { /* 坏行跳过，继续往前找 */ }
+    }
+    return null
+  } catch { return null }
+}
 
 export const name = 'agent-notify'
 /** 不依赖任何宿主服务：本插件是通道，不是消费者。 */
@@ -145,6 +196,21 @@ export function apply(ctx: Context, config: Config): void {
       } catch { /* 试下一路径 */ }
     }
     logger.warn('留痕写入失败（两条路径均不可写）：' + tracePath)
+  }
+
+  // 2026-10-18 修复（`t-79d7bdec`）：从留痕重建去重状态。
+  // 此前 `lastSent` 只活在进程内 ⇒ 每次重启归零 ⇒ 同键告警重判「首次」⇒ 冷却失效
+  // （越故障越发得出去、越重启越挡不住，与设计意图相反）。留痕（I4）是既有单一真源，
+  // 最后一条 `sent` 行即「上次实际发出」的事实。双路径尝试与 writeTrace 保持一致。
+  {
+    const rebuilt = rebuildDedupFromTrace(tracePath) ?? rebuildDedupFromTrace('notify-trace.jsonl')
+    if (rebuilt === null) {
+      writeTrace({ stage: 'dedup-restore-skipped', detail: '留痕中无 sent 行（首启或留痕被清）——冷却按「无历史」处理' })
+    } else {
+      lastSent.atMs = rebuilt.atMs
+      lastSent.dedupKey = rebuilt.dedupKey
+      writeTrace({ stage: 'dedup-restored', dedupKey: rebuilt.dedupKey, atMs: rebuilt.atMs, detail: '从留痕重建去重状态（重启不再归零）' })
+    }
   }
 
   const ready = (): { ok: boolean; detail: string } => {

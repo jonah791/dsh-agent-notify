@@ -220,12 +220,20 @@ test('壳层：每次调用都留痕（含被抑制的那次）', async () => {
   await svc.alert({ title: 'A', lines: ['x'], dedupKey: 'trace-key' })
   assert.ok(existsSync(cfg.tracePath), '留痕文件不存在')
   const rows = readFileSync(cfg.tracePath, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
-  assert.equal(rows.length, 3, '应有 ready + sent + suppressed 三行')
-  assert.deepEqual(rows.map((r) => r.stage), ['ready', 'sent', 'suppressed'])
+  // 2026-10-18（`t-79d7bdec`）：装配期新增一行 dedup-restore-*（「去重状态从留痕重建」的自证行）。
+  // 把它排除后，本条要守的事实一个不变：三行，且顺序 ready → sent → suppressed。
+  const flow = rows.filter((r) => !String(r.stage).startsWith('dedup-restore'))
+  assert.equal(flow.length, 3, '应有 ready + sent + suppressed 三行（dedup-restore-* 自证行不计）')
+  assert.deepEqual(flow.map((r) => r.stage), ['ready', 'sent', 'suppressed'])
+  // 重建自证行本身也必须存在——否则「重启后冷却还灵不灵」在留痕里看不出来（§5.22 规则 1）。
+  const restore = rows.filter((r) => String(r.stage).startsWith('dedup-restore'))
+  assert.equal(restore.length, 1, '装配期应留下一行 dedup-restore-* 自证')
   // 装配自证行（§5.22 规则 1）必须**带结论**，不能只是一句「来了」——
   // 否则读数看不出「凭据到底解没解析出来」，自证就退化成又一个有心跳没健康的地方。
-  assert.equal(typeof rows[0].ok, 'boolean')
-  assert.ok(String(rows[0].detail).length > 0, 'ready 行未带 ready() 的结论')
+  const readyRow = flow[0]
+  assert.equal(readyRow.stage, 'ready')
+  assert.equal(typeof readyRow.ok, 'boolean')
+  assert.ok(String(readyRow.detail).length > 0, 'ready 行未带 ready() 的结论')
 })
 
 // 尸体样本 6：enabled 显式 false ⇒ 不 provide 服务（挂载但不贡献）
