@@ -14,7 +14,7 @@
   <a href="https://github.com/jonah791/dsh-agent-notify"><img src="https://img.shields.io/badge/version-0.1.0-blue" alt="version"></a>
   <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
-  <img src="https://img.shields.io/badge/tests-37%20passed-brightgreen" alt="tests">
+  <img src="https://img.shields.io/badge/tests-53%20passed-brightgreen" alt="tests">
 </p>
 
 **一句话**：**出外告警的唯一通道**——任何插件都能通过它，在「我不在场」时把话喊出机器。
